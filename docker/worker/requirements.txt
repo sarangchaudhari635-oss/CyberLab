@@ -1,0 +1,9 @@
+pycryptodome
+cryptography
+requests
+beautifulsoup4
+Pillow
+pefile
+capstone
+z3-solver
+pyelftools

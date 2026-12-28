@@ -1,0 +1,1 @@
+CTF environment test successful

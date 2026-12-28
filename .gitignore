@@ -4,3 +4,15 @@ __pycache__/
 .venv/
 workspace/logs/
 workspace/output/
+
+# Local databases and backups
+*.db
+*.db-*
+*.db.*
+
+# Local environment and secrets
+.env.*
+!.env.example
+
+# Runtime data
+orchestrator/data/
