@@ -157,6 +157,12 @@ OPERATIONS = {
 }
 
 
+def api_get(path):
+    request = Request(API_BASE + path, method="GET")
+    with urlopen(request, timeout=TIMEOUT_SECONDS) as response:
+        return json.loads(response.read().decode("utf-8"))
+
+
 def api_post(path, payload=None):
     body = None if payload is None else json.dumps(payload).encode("utf-8")
 
@@ -192,8 +198,30 @@ def main():
         return 1
 
     try:
+        sys_status = api_get("/system/status")
+        if sys_status.get("kill_switch", {}).get("stopped"):
+            reason = sys_status.get("kill_switch", {}).get("reason") or "stopped"
+            print(f"Global kill switch is active ({reason}); not claiming work.")
+            return 0
+    except HTTPError:
+        # Proceed to claim-next which enforces kill switch server-side.
+        pass
+    except (URLError, TimeoutError, OSError) as exc:
+        print(f"ERROR: Could not query system status: {type(exc).__name__}")
+        return 1
+
+    try:
         task = api_post("/tasks/claim-next")
-    except (HTTPError, URLError, TimeoutError, OSError) as exc:
+    except HTTPError as exc:
+        if exc.code == 423:
+            print("Global kill switch is active; claim rejected.")
+            return 0
+        if exc.code == 429:
+            print("Worker concurrency limit reached; claim deferred.")
+            return 0
+        print(f"ERROR: Could not claim a task: HTTPError({exc.code})")
+        return 1
+    except (URLError, TimeoutError, OSError) as exc:
         print(f"ERROR: Could not claim a task: {type(exc).__name__}")
         return 1
 

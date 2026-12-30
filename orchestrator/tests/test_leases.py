@@ -221,6 +221,7 @@ class LeaseApiTests(unittest.TestCase):
                 "WORKER_ID": "worker-1",
                 "TASK_LEASE_SECONDS": "60",
                 "MAX_TASK_ATTEMPTS": "3",
+                "MAX_DOCKER_WORKERS": "2",
             },
             clear=False,
         )
@@ -804,6 +805,7 @@ class LeaseApiTests(unittest.TestCase):
         with (
             mock.patch.object(worker_controller, "WORKER_ID", "worker-1"),
             mock.patch.object(worker_controller, "WORKER_API_TOKEN", TEST_TOKEN),
+            mock.patch.object(worker_controller, "api_get", return_value={"kill_switch": {"stopped": False}}),
             mock.patch.object(worker_controller, "api_post", side_effect=fake_api_post),
         ):
             exit_code = worker_controller.main()

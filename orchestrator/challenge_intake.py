@@ -23,8 +23,10 @@ import zipfile
 
 try:
     from .app.database import format_utc, get_connection, initialize_database, utc_now
+    from .resource_config import DiskSpaceError, enforce_disk_space
 except ImportError:
     from app.database import format_utc, get_connection, initialize_database, utc_now
+    from resource_config import DiskSpaceError, enforce_disk_space
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
 
@@ -460,6 +462,21 @@ def register_challenge(
         ).fetchone()
         if existing is not None:
             raise DuplicateChallengeError(sha256=sha256, existing_id=existing["id"])
+
+    # Enforce disk-space guard before copying originals or extracting archives.
+    # Never auto-deletes files; logs rejection in system_events if threshold violated.
+    try:
+        with get_connection(db_path) as guard_conn:
+            enforce_disk_space(
+                dirs["originals"],
+                required_bytes=actual_size * 2,
+                conn=guard_conn,
+                action="challenge_intake",
+                actor="challenge_intake",
+            )
+            guard_conn.commit()
+    except DiskSpaceError as exc:
+        raise ChallengeIntakeError(str(exc)) from exc
 
     challenge_uid = f"chal-{secrets.token_hex(6)}"
     now_str = format_utc(utc_now())

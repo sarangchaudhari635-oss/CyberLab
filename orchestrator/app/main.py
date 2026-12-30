@@ -6,9 +6,21 @@ from datetime import datetime, timedelta
 from pathlib import Path
 
 from dotenv import load_dotenv
-from fastapi import Depends, FastAPI, Header, HTTPException
+from fastapi import Depends, FastAPI, Header, HTTPException, Query
 from pydantic import BaseModel, Field
 
+from ..kill_switch import (
+    get_system_state,
+    record_system_event,
+    resume_system,
+    stop_system,
+)
+from ..resource_config import (
+    check_disk_space,
+    check_lab_target_capacity,
+    check_worker_concurrency,
+    get_resource_status,
+)
 from ..scope_engine import (
     ALLOWED_ENVIRONMENT_TYPES,
     ALLOWED_HYPOTHESIS_CATEGORIES,
@@ -24,6 +36,51 @@ from ..scope_engine import (
     validate_internal_network,
     validate_scope_request,
     validate_target_host,
+)
+from .knowledge import (
+    KnowledgeConflictError,
+    KnowledgeNotFoundError,
+    KnowledgeSecurityError,
+    KnowledgeService,
+    KnowledgeValidationError,
+)
+from .knowledge.models import KnowledgeCreateRequest, KnowledgeUpdateRequest
+from .execution import (
+    ExecutionBroker,
+    ExecutionCancelRequest,
+    ExecutionKillSwitchError,
+    ExecutionNotFoundError,
+    ExecutionPolicyError,
+    ExecutionRepeatRequest,
+    ExecutionRequestInput,
+    ExecutionValidationError,
+    recover_expired_executions,
+)
+from .workflows import (
+    WorkflowBudgetError,
+    WorkflowControlRequest,
+    WorkflowEngine,
+    WorkflowKillSwitchError,
+    WorkflowNotFoundError,
+    WorkflowRunCreateRequest,
+    WorkflowScheduler,
+    WorkflowValidationError,
+    get_workflow,
+    list_workflows,
+    seed_default_workflows,
+)
+from .agents import (
+    AgentBudgetError,
+    AgentKillSwitchError,
+    AgentNotFoundError,
+    AgentRunControlRequest,
+    AgentRunCreateRequest,
+    AgentRuntime,
+    AgentValidationError,
+    ProviderError,
+    get_agent,
+    list_agents,
+    seed_default_agents,
 )
 from .database import (
     format_utc,
@@ -273,6 +330,77 @@ def recover_expired_leases(
     return recovered
 
 
+def authenticate_operator(
+    x_operator_token: str | None = Header(default=None, alias="X-Operator-Token"),
+) -> str:
+    """Authenticate an operator using a separate credential from workers.
+
+    Uses constant-time comparison and never logs raw tokens.
+    """
+    configured_token = os.getenv("OPERATOR_API_TOKEN")
+    operator_id = (os.getenv("OPERATOR_ID") or "operator").strip() or "operator"
+
+    if not configured_token or not configured_token.strip():
+        raise HTTPException(503, "Operator authentication is not configured")
+
+    # Explicitly reject empty tokens or mismatch (never fall back to worker token).
+    if not x_operator_token or not secrets.compare_digest(
+        x_operator_token, configured_token
+    ):
+        try:
+            with get_connection() as conn:
+                record_system_event(
+                    conn,
+                    "operator_auth_failed",
+                    "unknown",
+                    "Rejected missing or invalid operator credential",
+                )
+                conn.commit()
+        except Exception:
+            pass
+        raise HTTPException(401, "Invalid or missing operator token")
+
+    return operator_id
+
+
+def _ensure_system_running(conn) -> None:
+    """Raise HTTP 423 when the persistent global kill switch is stopped."""
+    state = get_system_state(conn=conn)
+    if state["stopped"]:
+        raise HTTPException(
+            423,
+            f"Global kill switch is active: {state['reason'] or 'stopped'}",
+        )
+
+
+def _ensure_disk_capacity(conn, action: str, required_bytes: int = 0) -> None:
+    disk = check_disk_space(
+        conn=conn,
+        required_bytes=required_bytes,
+        action=action,
+        actor="orchestrator",
+    )
+    if not disk["ok"]:
+        conn.commit()
+        raise HTTPException(
+            507,
+            (
+                f"Insufficient disk space for {action} on "
+                f"{disk['limiting_filesystem'] or 'unknown'}: "
+                f"{disk['effective_free_gb']} GiB free "
+                f"(minimum {disk['min_free_disk_gb']} GiB required)"
+            ),
+        )
+
+
+class SystemStopRequest(BaseModel):
+    reason: str = Field(min_length=1, max_length=500)
+
+
+class SystemResumeRequest(BaseModel):
+    reason: str | None = Field(default=None, max_length=500)
+
+
 def authenticate_worker(
     x_worker_token: str | None = Header(default=None, alias="X-Worker-Token"),
 ) -> str:
@@ -297,11 +425,66 @@ def authenticate_worker(
 @app.on_event("startup")
 def startup():
     initialize_database()
+    with get_connection() as conn:
+        conn.execute("BEGIN IMMEDIATE")
+        seed_default_agents(conn)
+        seed_default_workflows(conn)
+        agent_runtime.recover_crashed_runs(conn)
+        workflow_engine.recover_on_startup(conn)
+        recover_expired_executions(conn)
+        conn.commit()
+    if os.getenv("DISABLE_WORKFLOW_SCHEDULER", "").strip().lower() not in {"1", "true", "yes"}:
+        workflow_scheduler.start()
+
+
+@app.on_event("shutdown")
+def shutdown():
+    workflow_scheduler.stop()
 
 
 @app.get("/health")
 def health():
     return {"status": "healthy"}
+
+
+@app.get("/system/status")
+def system_status():
+    with get_connection() as conn:
+        ks = get_system_state(conn=conn)
+        resources = get_resource_status(conn=conn)
+        return {
+            "kill_switch": ks,
+            "resources": resources,
+            "auth_configured": {
+                "worker": bool(os.getenv("WORKER_API_TOKEN") and os.getenv("WORKER_ID")),
+                "operator": bool(os.getenv("OPERATOR_API_TOKEN")),
+            },
+        }
+
+
+@app.post("/system/stop")
+def system_stop(
+    req: SystemStopRequest,
+    operator_id: str = Depends(authenticate_operator),
+):
+    with get_connection() as conn:
+        conn.execute("BEGIN IMMEDIATE")
+        state = stop_system(req.reason, operator_id=operator_id, conn=conn)
+        conn.commit()
+        return state
+
+
+@app.post("/system/resume")
+def system_resume(
+    req: SystemResumeRequest | None = None,
+    operator_id: str = Depends(authenticate_operator),
+):
+    note = req.reason if req is not None else None
+    with get_connection() as conn:
+        conn.execute("BEGIN IMMEDIATE")
+        state = resume_system(operator_id=operator_id, reason=note, conn=conn)
+        conn.commit()
+        return state
 
 
 @app.get("/challenges")
@@ -403,6 +586,8 @@ def create_challenge_analysis(challenge_id: int, req: AnalysisRequest):
     now_str = format_utc(utc_now())
     with get_connection() as conn:
         conn.execute("BEGIN IMMEDIATE")
+        _ensure_system_running(conn)
+        _ensure_disk_capacity(conn, action="analysis_queue")
 
         challenge = conn.execute(
             "SELECT id, challenge_uid, category, status FROM challenges WHERE id = ?",
@@ -614,6 +799,9 @@ def create_task(task: TaskRequest):
     now_str = format_utc(utc_now())
     with get_connection() as conn:
         conn.execute("BEGIN IMMEDIATE")
+        _ensure_system_running(conn)
+        if is_analysis:
+            _ensure_disk_capacity(conn, action="analysis_task_create")
 
         if task.challenge_id is not None:
             challenge = conn.execute(
@@ -703,8 +891,29 @@ def claim_next_task(worker_id: str = Depends(authenticate_worker)):
         now_str = format_utc(now)
         expires_str = format_utc(now + timedelta(seconds=lease_seconds))
 
+        # Block claiming new work when global kill switch is stopped.
+        state = get_system_state(conn=conn)
+        if state["stopped"]:
+            conn.rollback()
+            raise HTTPException(
+                423,
+                f"Global kill switch is active: {state['reason'] or 'stopped'}",
+            )
+
         # Recover expired leases atomically before selecting the next task.
         recover_expired_leases(conn, now, max_attempts)
+
+        # Enforce configured maximum concurrent Docker worker tasks.
+        worker_cap = check_worker_concurrency(conn)
+        if not worker_cap["allowed"]:
+            conn.commit()
+            raise HTTPException(
+                429,
+                (
+                    f"Maximum Docker worker concurrency reached "
+                    f"({worker_cap['active_workers']}/{worker_cap['max_docker_workers']})"
+                ),
+            )
 
         if not allowed_ops:
             conn.commit()
@@ -820,8 +1029,29 @@ def claim_task(
         now_str = format_utc(now)
         expires_str = format_utc(now + timedelta(seconds=lease_seconds))
 
+        # Block claiming new work when global kill switch is stopped.
+        state = get_system_state(conn=conn)
+        if state["stopped"]:
+            conn.rollback()
+            raise HTTPException(
+                423,
+                f"Global kill switch is active: {state['reason'] or 'stopped'}",
+            )
+
         # Recover expired leases atomically before attempting to claim.
         recover_expired_leases(conn, now, max_attempts)
+
+        # Enforce configured maximum concurrent Docker worker tasks.
+        worker_cap = check_worker_concurrency(conn)
+        if not worker_cap["allowed"]:
+            conn.commit()
+            raise HTTPException(
+                429,
+                (
+                    f"Maximum Docker worker concurrency reached "
+                    f"({worker_cap['active_workers']}/{worker_cap['max_docker_workers']})"
+                ),
+            )
 
         task = conn.execute(
             """SELECT id, name, category, operation, challenge_id,
@@ -1228,7 +1458,25 @@ class TargetCreateRequest(BaseModel):
     technology_stack: str | None = Field(default=None, max_length=500)
     version_source: str | None = Field(default="manual")
     version_confidence: float | None = Field(default=None, ge=0.0, le=1.0)
+    permitted_ports: list[int] | None = Field(default=None, max_length=20)
+    permitted_protocols: list[str] | None = Field(default=None, max_length=10)
+    authorization_status: str = "authorized"
+    scope_id: int | None = Field(default=None, ge=1)
     status: str = "active"
+
+
+class TargetUpdateRequest(BaseModel):
+    name: str | None = Field(default=None, min_length=1, max_length=120)
+    software_name: str | None = Field(default=None, max_length=120)
+    software_version: str | None = Field(default=None, max_length=64)
+    port: int | None = Field(default=None, ge=1, le=65535)
+    protocol: str | None = Field(default=None, max_length=16)
+    permitted_ports: list[int] | None = Field(default=None, max_length=20)
+    permitted_protocols: list[str] | None = Field(default=None, max_length=10)
+    authorization_status: str | None = Field(default=None, max_length=32)
+    authorization_notes: str | None = Field(default=None, max_length=1000)
+    scope_id: int | None = Field(default=None, ge=1)
+    status: str | None = Field(default=None, max_length=32)
 
 
 class ScopeCreateRequest(BaseModel):
@@ -1298,7 +1546,10 @@ def _format_scope_row(row) -> dict:
 
 
 @app.post("/labs")
-def create_lab(req: LabCreateRequest):
+def create_lab(
+    req: LabCreateRequest,
+    operator_id: str = Depends(authenticate_operator),
+):
     name = req.name.strip()
     if not name:
         raise HTTPException(400, "Lab name cannot be blank")
@@ -1317,6 +1568,8 @@ def create_lab(req: LabCreateRequest):
     lab_uid = f"lab-{secrets.token_hex(6)}"
     now_str = format_utc(utc_now())
     with get_connection() as conn:
+        _ensure_system_running(conn)
+        _ensure_disk_capacity(conn, action="lab_create")
         cursor = conn.execute(
             """INSERT INTO labs (
                    lab_uid, name, description, environment_type,
@@ -1369,7 +1622,11 @@ def list_lab_targets(lab_id: int):
 
 
 @app.post("/labs/{lab_id}/targets")
-def register_lab_target(lab_id: int, req: TargetCreateRequest):
+def register_lab_target(
+    lab_id: int,
+    req: TargetCreateRequest,
+    operator_id: str = Depends(authenticate_operator),
+):
     name = req.name.strip()
     if not name:
         raise HTTPException(400, "Target name cannot be blank")
@@ -1382,6 +1639,12 @@ def register_lab_target(lab_id: int, req: TargetCreateRequest):
     if req.version_source is not None and req.version_source not in ALLOWED_VERSION_SOURCES:
         raise HTTPException(400, "Unsupported version_source")
 
+    if req.authorization_status not in {"authorized", "pending", "revoked", "unauthorized"}:
+        raise HTTPException(400, "Unsupported authorization_status")
+    if req.permitted_ports is not None and not all(isinstance(p, int) and 1 <= p <= 65535 for p in req.permitted_ports):
+        raise HTTPException(400, "permitted_ports entries must be valid TCP/UDP ports (1..65535)")
+    if req.permitted_protocols is not None and not all(str(p).lower() in ALLOWED_PROTOCOLS for p in req.permitted_protocols):
+        raise HTTPException(400, "permitted_protocols contains unsupported protocol")
     try:
         host = validate_target_host(req.host_identifier)
     except ValueError as exc:
@@ -1390,9 +1653,20 @@ def register_lab_target(lab_id: int, req: TargetCreateRequest):
     target_uid = f"tgt-{secrets.token_hex(6)}"
     now_str = format_utc(utc_now())
     with get_connection() as conn:
+        _ensure_system_running(conn)
         lab = conn.execute("SELECT id FROM labs WHERE id = ?", (lab_id,)).fetchone()
         if lab is None:
             raise HTTPException(404, "Lab not found")
+        if req.status == "active":
+            cap = check_lab_target_capacity(conn)
+            if not cap["allowed"]:
+                raise HTTPException(
+                    429,
+                    (
+                        f"Maximum active lab targets reached "
+                        f"({cap['active_lab_targets']}/{cap['max_active_lab_targets']})"
+                    ),
+                )
 
         cursor = conn.execute(
             """INSERT INTO lab_targets (
@@ -1400,8 +1674,9 @@ def register_lab_target(lab_id: int, req: TargetCreateRequest):
                    target_type, host_identifier, port, protocol, environment,
                    authorization_notes, service_info, application_type,
                    technology_stack, version_source, version_confidence,
+                   permitted_ports_json, permitted_protocols_json, authorization_status, scope_id,
                    status, created_at, updated_at
-               ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+               ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
             (
                 lab_id,
                 target_uid,
@@ -1419,6 +1694,10 @@ def register_lab_target(lab_id: int, req: TargetCreateRequest):
                 req.technology_stack.strip() if req.technology_stack else None,
                 req.version_source,
                 req.version_confidence,
+                json.dumps(req.permitted_ports) if req.permitted_ports is not None else (json.dumps([req.port]) if req.port else None),
+                json.dumps([p.lower() for p in req.permitted_protocols]) if req.permitted_protocols is not None else (json.dumps([req.protocol.lower()]) if req.protocol else None),
+                req.authorization_status,
+                req.scope_id,
                 req.status,
                 now_str,
                 now_str,
@@ -1446,8 +1725,59 @@ def get_target(target_id: int):
         return dict(row)
 
 
+@app.patch("/targets/{target_id}")
+def update_target(
+    target_id: int,
+    req: TargetUpdateRequest,
+    operator_id: str = Depends(authenticate_operator),
+):
+    if req.status is not None and req.status not in ALLOWED_TARGET_STATUSES:
+        raise HTTPException(400, "Unsupported target status")
+    if req.protocol is not None and req.protocol not in ALLOWED_PROTOCOLS:
+        raise HTTPException(400, "Unsupported protocol")
+    if req.authorization_status is not None and req.authorization_status not in {"authorized", "pending", "revoked", "unauthorized"}:
+        raise HTTPException(400, "Unsupported authorization_status")
+    if req.permitted_ports is not None and not all(isinstance(p, int) and 1 <= p <= 65535 for p in req.permitted_ports):
+        raise HTTPException(400, "permitted_ports entries must be valid ports")
+    if req.permitted_protocols is not None and not all(str(p).lower() in ALLOWED_PROTOCOLS for p in req.permitted_protocols):
+        raise HTTPException(400, "permitted_protocols contains unsupported protocol")
+
+    with get_connection() as conn:
+        conn.execute("BEGIN IMMEDIATE")
+        existing = conn.execute("SELECT * FROM lab_targets WHERE id = ?", (target_id,)).fetchone()
+        if existing is None:
+            conn.rollback()
+            raise HTTPException(404, "Target not found")
+        sets = ["updated_at = ?"]
+        params: list = [format_utc(utc_now())]
+        for field, col in (
+            ("name", "name"), ("software_name", "software_name"), ("software_version", "software_version"),
+            ("port", "port"), ("protocol", "protocol"), ("authorization_status", "authorization_status"),
+            ("authorization_notes", "authorization_notes"), ("scope_id", "scope_id"), ("status", "status"),
+        ):
+            val = getattr(req, field)
+            if val is not None:
+                sets.append(f"{col} = ?")
+                params.append(val.strip() if isinstance(val, str) else val)
+        if req.permitted_ports is not None:
+            sets.append("permitted_ports_json = ?")
+            params.append(json.dumps(req.permitted_ports))
+        if req.permitted_protocols is not None:
+            sets.append("permitted_protocols_json = ?")
+            params.append(json.dumps([p.lower() for p in req.permitted_protocols]))
+        params.append(target_id)
+        conn.execute(f"UPDATE lab_targets SET {', '.join(sets)} WHERE id = ?", tuple(params))
+        record_system_event(conn, "target_updated", operator_id, f"Updated target {target_id}")
+        conn.commit()
+        return dict(conn.execute("SELECT * FROM lab_targets WHERE id = ?", (target_id,)).fetchone())
+
+
 @app.post("/labs/{lab_id}/scope")
-def create_lab_scope(lab_id: int, req: ScopeCreateRequest):
+def create_lab_scope(
+    lab_id: int,
+    req: ScopeCreateRequest,
+    operator_id: str = Depends(authenticate_operator),
+):
     try:
         permitted = validate_action_list(req.permitted_actions)
         prohibited = validate_action_list(req.prohibited_actions)
@@ -1573,7 +1903,11 @@ def create_approval_request(req: ApprovalCreateRequest):
 
 
 @app.post("/approvals/{approval_id}/decide")
-def decide_approval(approval_id: int, req: ApprovalDecisionRequest):
+def decide_approval(
+    approval_id: int,
+    req: ApprovalDecisionRequest,
+    operator_id: str = Depends(authenticate_operator),
+):
     if req.status not in {"approved", "rejected", "revoked"}:
         raise HTTPException(400, "Decision status must be approved, rejected, or revoked")
     approver = req.approver.strip()
@@ -1751,3 +2085,657 @@ def list_research_findings():
     with get_connection() as conn:
         rows = conn.execute("SELECT * FROM research_findings ORDER BY id DESC").fetchall()
         return [dict(r) for r in rows]
+
+
+# ---------------------------------------------------------------------------
+# Milestone 2: AI Ecosystem Knowledge Infrastructure API
+# ---------------------------------------------------------------------------
+
+knowledge_service = KnowledgeService()
+
+
+@app.post("/knowledge/records")
+def create_knowledge_record(
+    req: KnowledgeCreateRequest,
+    operator_id: str = Depends(authenticate_operator),
+):
+    with get_connection() as conn:
+        conn.execute("BEGIN IMMEDIATE")
+        _ensure_system_running(conn)
+        try:
+            record = knowledge_service.create_record(req, conn=conn, check_kill_switch=False)
+        except (KnowledgeValidationError, ValueError) as exc:
+            conn.rollback()
+            raise HTTPException(400, str(exc)) from exc
+        except KnowledgeSecurityError as exc:
+            conn.rollback()
+            raise HTTPException(400, str(exc)) from exc
+        except KnowledgeConflictError as exc:
+            conn.rollback()
+            raise HTTPException(409, str(exc)) from exc
+        record_system_event(
+            conn,
+            "knowledge_record_created",
+            operator_id,
+            f"Created {record['record_type']} record {record['record_id']}",
+        )
+        conn.commit()
+        return record
+
+
+@app.get("/knowledge/records")
+def list_knowledge_records(
+    record_type: str | None = Query(default=None),
+    category: str | None = Query(default=None),
+    status: str | None = Query(default=None),
+    tag: str | None = Query(default=None),
+    limit: int = Query(default=50, ge=1, le=200),
+    offset: int = Query(default=0, ge=0),
+):
+    with get_connection() as conn:
+        return knowledge_service.list_records(
+            conn=conn,
+            record_type=record_type,
+            category=category,
+            status=status,
+            tag=tag,
+            limit=limit,
+            offset=offset,
+        )
+
+
+@app.get("/knowledge/records/{record_id}")
+def get_knowledge_record(record_id: str):
+    with get_connection() as conn:
+        try:
+            return knowledge_service.get_record(record_id, conn=conn)
+        except KnowledgeValidationError as exc:
+            raise HTTPException(400, str(exc)) from exc
+        except KnowledgeSecurityError as exc:
+            raise HTTPException(400, str(exc)) from exc
+        except KnowledgeNotFoundError as exc:
+            raise HTTPException(404, str(exc)) from exc
+
+
+@app.patch("/knowledge/records/{record_id}")
+def update_knowledge_record(
+    record_id: str,
+    req: KnowledgeUpdateRequest,
+    operator_id: str = Depends(authenticate_operator),
+):
+    with get_connection() as conn:
+        conn.execute("BEGIN IMMEDIATE")
+        _ensure_system_running(conn)
+        try:
+            record = knowledge_service.update_record(record_id, req, conn=conn, check_kill_switch=False)
+        except (KnowledgeValidationError, ValueError) as exc:
+            conn.rollback()
+            raise HTTPException(400, str(exc)) from exc
+        except KnowledgeSecurityError as exc:
+            conn.rollback()
+            raise HTTPException(400, str(exc)) from exc
+        except KnowledgeNotFoundError as exc:
+            conn.rollback()
+            raise HTTPException(404, str(exc)) from exc
+        except KnowledgeConflictError as exc:
+            conn.rollback()
+            raise HTTPException(409, str(exc)) from exc
+        record_system_event(
+            conn,
+            "knowledge_record_updated",
+            operator_id,
+            f"Updated {record['record_type']} record {record['record_id']} to v{record['version']}",
+        )
+        conn.commit()
+        return record
+
+
+@app.get("/knowledge/search")
+def search_knowledge_records(
+    q: str | None = Query(default=None, max_length=200),
+    record_type: str | None = Query(default=None),
+    category: str | None = Query(default=None),
+    status: str | None = Query(default=None),
+    tag: str | None = Query(default=None),
+    entity_type: str | None = Query(default=None),
+    entity_id: str | None = Query(default=None),
+    limit: int = Query(default=50, ge=1, le=200),
+):
+    with get_connection() as conn:
+        return knowledge_service.search_records(
+            conn=conn,
+            query=q,
+            record_type=record_type,
+            category=category,
+            status=status,
+            tag=tag,
+            entity_type=entity_type,
+            entity_id=entity_id,
+            limit=limit,
+        )
+
+
+@app.get("/knowledge/related/{record_id}")
+def get_related_knowledge_records(
+    record_id: str,
+    limit: int = Query(default=50, ge=1, le=200),
+):
+    with get_connection() as conn:
+        try:
+            return knowledge_service.get_related(record_id, limit=limit, conn=conn)
+        except KnowledgeValidationError as exc:
+            raise HTTPException(400, str(exc)) from exc
+        except KnowledgeNotFoundError as exc:
+            raise HTTPException(404, str(exc)) from exc
+
+
+# ---------------------------------------------------------------------------
+# Milestone 3: Autonomous AI Agent Orchestration API
+# ---------------------------------------------------------------------------
+
+agent_runtime = AgentRuntime(knowledge_service=knowledge_service)
+
+
+@app.get("/agents")
+def api_list_agents(domain: str | None = Query(default=None)):
+    with get_connection() as conn:
+        conn.execute("BEGIN IMMEDIATE")
+        agents = list_agents(conn, domain=domain)
+        conn.commit()
+        return agents
+
+
+@app.post("/agents/runs")
+def api_create_agent_run(
+    req: AgentRunCreateRequest,
+    operator_id: str = Depends(authenticate_operator),
+):
+    with get_connection() as conn:
+        conn.execute("BEGIN IMMEDIATE")
+        try:
+            run = agent_runtime.create_run(conn, req, actor=operator_id)
+            if req.auto_execute:
+                run = agent_runtime.execute_run(conn, run["run_id"], actor=operator_id)
+            conn.commit()
+            return run
+        except AgentKillSwitchError as exc:
+            conn.rollback()
+            raise HTTPException(423, str(exc)) from exc
+        except AgentBudgetError as exc:
+            conn.rollback()
+            raise HTTPException(429, str(exc)) from exc
+        except AgentNotFoundError as exc:
+            conn.rollback()
+            raise HTTPException(404, str(exc)) from exc
+        except (AgentValidationError, ProviderError) as exc:
+            conn.rollback()
+            raise HTTPException(400, str(exc)) from exc
+
+
+@app.get("/agents/runs")
+def api_list_agent_runs(
+    state: str | None = Query(default=None),
+    agent_id: str | None = Query(default=None),
+    limit: int = Query(default=50, ge=1, le=200),
+):
+    with get_connection() as conn:
+        return agent_runtime.list_runs(conn, state=state, agent_id=agent_id, limit=limit)
+
+
+@app.get("/agents/runs/{run_id}")
+def api_get_agent_run(run_id: str):
+    with get_connection() as conn:
+        try:
+            return agent_runtime.get_run(conn, run_id)
+        except AgentValidationError as exc:
+            raise HTTPException(400, str(exc)) from exc
+        except AgentNotFoundError as exc:
+            raise HTTPException(404, str(exc)) from exc
+
+
+@app.post("/agents/runs/{run_id}/pause")
+def api_pause_agent_run(
+    run_id: str,
+    req: AgentRunControlRequest | None = None,
+    operator_id: str = Depends(authenticate_operator),
+):
+    with get_connection() as conn:
+        conn.execute("BEGIN IMMEDIATE")
+        try:
+            run = agent_runtime.pause_run(
+                conn,
+                run_id,
+                reason=req.reason if req else None,
+                actor=operator_id,
+            )
+            conn.commit()
+            return run
+        except AgentNotFoundError as exc:
+            conn.rollback()
+            raise HTTPException(404, str(exc)) from exc
+        except AgentValidationError as exc:
+            conn.rollback()
+            raise HTTPException(409, str(exc)) from exc
+
+
+@app.post("/agents/runs/{run_id}/resume")
+def api_resume_agent_run(
+    run_id: str,
+    req: AgentRunControlRequest | None = None,
+    operator_id: str = Depends(authenticate_operator),
+):
+    with get_connection() as conn:
+        conn.execute("BEGIN IMMEDIATE")
+        try:
+            run = agent_runtime.resume_run(
+                conn,
+                run_id,
+                approval_id=req.approval_id if req else None,
+                execute=req.execute if req else True,
+                actor=operator_id,
+            )
+            conn.commit()
+            return run
+        except AgentKillSwitchError as exc:
+            conn.rollback()
+            raise HTTPException(423, str(exc)) from exc
+        except AgentBudgetError as exc:
+            conn.rollback()
+            raise HTTPException(429, str(exc)) from exc
+        except AgentNotFoundError as exc:
+            conn.rollback()
+            raise HTTPException(404, str(exc)) from exc
+        except (AgentValidationError, ProviderError) as exc:
+            conn.rollback()
+            raise HTTPException(409, str(exc)) from exc
+
+
+@app.post("/agents/runs/{run_id}/cancel")
+def api_cancel_agent_run(
+    run_id: str,
+    req: AgentRunControlRequest | None = None,
+    operator_id: str = Depends(authenticate_operator),
+):
+    with get_connection() as conn:
+        conn.execute("BEGIN IMMEDIATE")
+        try:
+            run = agent_runtime.cancel_run(
+                conn,
+                run_id,
+                reason=req.reason if req else None,
+                actor=operator_id,
+            )
+            conn.commit()
+            return run
+        except AgentNotFoundError as exc:
+            conn.rollback()
+            raise HTTPException(404, str(exc)) from exc
+        except AgentValidationError as exc:
+            conn.rollback()
+            raise HTTPException(409, str(exc)) from exc
+
+
+@app.get("/agents/runs/{run_id}/history")
+def api_get_agent_run_history(run_id: str):
+    with get_connection() as conn:
+        try:
+            return agent_runtime.get_history(conn, run_id)
+        except AgentValidationError as exc:
+            raise HTTPException(400, str(exc)) from exc
+        except AgentNotFoundError as exc:
+            raise HTTPException(404, str(exc)) from exc
+
+
+@app.get("/agents/{agent_id}")
+def api_get_agent(agent_id: str):
+    with get_connection() as conn:
+        try:
+            conn.execute("BEGIN IMMEDIATE")
+            agent = get_agent(conn, agent_id)
+            conn.commit()
+            return agent
+        except AgentValidationError as exc:
+            conn.rollback()
+            raise HTTPException(400, str(exc)) from exc
+        except AgentNotFoundError as exc:
+            conn.rollback()
+            raise HTTPException(404, str(exc)) from exc
+
+
+# ---------------------------------------------------------------------------
+# Milestone 4: Persistent CTF & Vulnerability Research Workflow API
+# ---------------------------------------------------------------------------
+
+workflow_engine = WorkflowEngine(
+    agent_runtime=agent_runtime,
+    knowledge_service=knowledge_service,
+)
+workflow_scheduler = WorkflowScheduler(workflow_engine)
+
+
+@app.get("/workflows")
+def api_list_workflows(domain: str | None = Query(default=None)):
+    with get_connection() as conn:
+        conn.execute("BEGIN IMMEDIATE")
+        items = list_workflows(conn, domain=domain)
+        conn.commit()
+        return items
+
+
+@app.post("/workflows/runs")
+def api_create_workflow_run(
+    req: WorkflowRunCreateRequest,
+    operator_id: str = Depends(authenticate_operator),
+):
+    with get_connection() as conn:
+        conn.execute("BEGIN IMMEDIATE")
+        try:
+            run = workflow_engine.create_run(conn, req, actor=operator_id)
+            conn.commit()
+            return run
+        except WorkflowKillSwitchError as exc:
+            conn.rollback()
+            raise HTTPException(423, str(exc)) from exc
+        except WorkflowBudgetError as exc:
+            conn.rollback()
+            raise HTTPException(429, str(exc)) from exc
+        except WorkflowNotFoundError as exc:
+            conn.rollback()
+            raise HTTPException(404, str(exc)) from exc
+        except WorkflowValidationError as exc:
+            conn.rollback()
+            raise HTTPException(400, str(exc)) from exc
+
+
+@app.get("/workflows/runs")
+def api_list_workflow_runs(
+    state: str | None = Query(default=None),
+    domain: str | None = Query(default=None),
+    limit: int = Query(default=50, ge=1, le=200),
+):
+    with get_connection() as conn:
+        return workflow_engine.list_runs(conn, state=state, domain=domain, limit=limit)
+
+
+@app.get("/workflows/runs/{run_id}")
+def api_get_workflow_run(run_id: str):
+    with get_connection() as conn:
+        try:
+            return workflow_engine.get_run(conn, run_id)
+        except WorkflowValidationError as exc:
+            raise HTTPException(400, str(exc)) from exc
+        except WorkflowNotFoundError as exc:
+            raise HTTPException(404, str(exc)) from exc
+
+
+@app.post("/workflows/runs/{run_id}/pause")
+def api_pause_workflow_run(
+    run_id: str,
+    req: WorkflowControlRequest | None = None,
+    operator_id: str = Depends(authenticate_operator),
+):
+    with get_connection() as conn:
+        conn.execute("BEGIN IMMEDIATE")
+        try:
+            run = workflow_engine.pause_run(conn, run_id, reason=req.reason if req else None, actor=operator_id)
+            conn.commit()
+            return run
+        except WorkflowNotFoundError as exc:
+            conn.rollback()
+            raise HTTPException(404, str(exc)) from exc
+        except WorkflowValidationError as exc:
+            conn.rollback()
+            raise HTTPException(409, str(exc)) from exc
+
+
+@app.post("/workflows/runs/{run_id}/resume")
+def api_resume_workflow_run(
+    run_id: str,
+    req: WorkflowControlRequest | None = None,
+    operator_id: str = Depends(authenticate_operator),
+):
+    with get_connection() as conn:
+        conn.execute("BEGIN IMMEDIATE")
+        try:
+            run = workflow_engine.resume_run(
+                conn, run_id, approval_id=req.approval_id if req else None, actor=operator_id
+            )
+            conn.commit()
+            return run
+        except WorkflowKillSwitchError as exc:
+            conn.rollback()
+            raise HTTPException(423, str(exc)) from exc
+        except WorkflowNotFoundError as exc:
+            conn.rollback()
+            raise HTTPException(404, str(exc)) from exc
+        except WorkflowValidationError as exc:
+            conn.rollback()
+            raise HTTPException(409, str(exc)) from exc
+
+
+@app.post("/workflows/runs/{run_id}/cancel")
+def api_cancel_workflow_run(
+    run_id: str,
+    req: WorkflowControlRequest | None = None,
+    operator_id: str = Depends(authenticate_operator),
+):
+    with get_connection() as conn:
+        conn.execute("BEGIN IMMEDIATE")
+        try:
+            run = workflow_engine.cancel_run(conn, run_id, reason=req.reason if req else None, actor=operator_id)
+            conn.commit()
+            return run
+        except WorkflowNotFoundError as exc:
+            conn.rollback()
+            raise HTTPException(404, str(exc)) from exc
+        except WorkflowValidationError as exc:
+            conn.rollback()
+            raise HTTPException(409, str(exc)) from exc
+
+
+@app.get("/workflows/runs/{run_id}/steps")
+def api_get_workflow_steps(run_id: str):
+    with get_connection() as conn:
+        try:
+            return workflow_engine.get_steps(conn, run_id)
+        except WorkflowValidationError as exc:
+            raise HTTPException(400, str(exc)) from exc
+        except WorkflowNotFoundError as exc:
+            raise HTTPException(404, str(exc)) from exc
+
+
+@app.get("/workflows/runs/{run_id}/history")
+def api_get_workflow_history(run_id: str):
+    with get_connection() as conn:
+        try:
+            return workflow_engine.get_history(conn, run_id)
+        except WorkflowValidationError as exc:
+            raise HTTPException(400, str(exc)) from exc
+        except WorkflowNotFoundError as exc:
+            raise HTTPException(404, str(exc)) from exc
+
+
+@app.get("/workflows/{workflow_id}")
+def api_get_workflow(workflow_id: str):
+    with get_connection() as conn:
+        try:
+            conn.execute("BEGIN IMMEDIATE")
+            item = get_workflow(conn, workflow_id)
+            conn.commit()
+            return item
+        except WorkflowValidationError as exc:
+            conn.rollback()
+            raise HTTPException(400, str(exc)) from exc
+        except WorkflowNotFoundError as exc:
+            conn.rollback()
+            raise HTTPException(404, str(exc)) from exc
+
+
+# ---------------------------------------------------------------------------
+# Milestone 5: Controlled Execution & Evidence Verification API
+# ---------------------------------------------------------------------------
+
+from .execution.research_executor import ResearchExecutor as _ResearchExecutor
+execution_broker = ExecutionBroker(research_executor=_ResearchExecutor(enable_active=True))
+workflow_engine.execution_broker = execution_broker
+workflow_engine.step_executor.execution_broker = execution_broker
+
+
+@app.get("/executions")
+def api_list_executions(
+    domain: str | None = Query(default=None),
+    state: str | None = Query(default=None),
+    limit: int = Query(default=50, ge=1, le=200),
+):
+    with get_connection() as conn:
+        return execution_broker.list_executions(conn, domain=domain, state=state, limit=limit)
+
+
+@app.post("/executions")
+def api_create_execution(
+    req: ExecutionRequestInput,
+    operator_id: str = Depends(authenticate_operator),
+):
+    with get_connection() as conn:
+        conn.execute("BEGIN IMMEDIATE")
+        try:
+            result = execution_broker.submit_and_optionally_execute(conn, req, actor=operator_id)
+            conn.commit()
+            return result
+        except ExecutionKillSwitchError as exc:
+            conn.rollback()
+            raise HTTPException(423, str(exc)) from exc
+        except ExecutionPolicyError as exc:
+            conn.rollback()
+            code = 429 if exc.reason_code in {"worker_concurrency_exceeded"} else 403
+            raise HTTPException(code, str(exc)) from exc
+        except ExecutionNotFoundError as exc:
+            conn.rollback()
+            raise HTTPException(404, str(exc)) from exc
+        except ExecutionValidationError as exc:
+            conn.rollback()
+            raise HTTPException(400, str(exc)) from exc
+
+
+@app.get("/executions/{execution_id}")
+def api_get_execution(execution_id: str):
+    with get_connection() as conn:
+        try:
+            return execution_broker.get_execution(conn, execution_id)
+        except ExecutionValidationError as exc:
+            raise HTTPException(400, str(exc)) from exc
+        except ExecutionNotFoundError as exc:
+            raise HTTPException(404, str(exc)) from exc
+
+
+@app.post("/executions/{execution_id}/cancel")
+def api_cancel_execution(
+    execution_id: str,
+    req: ExecutionCancelRequest | None = None,
+    operator_id: str = Depends(authenticate_operator),
+):
+    with get_connection() as conn:
+        conn.execute("BEGIN IMMEDIATE")
+        try:
+            res = execution_broker.cancel_execution(
+                conn, execution_id, reason=req.reason if req else None, actor=operator_id
+            )
+            conn.commit()
+            return res
+        except ExecutionNotFoundError as exc:
+            conn.rollback()
+            raise HTTPException(404, str(exc)) from exc
+        except ExecutionValidationError as exc:
+            conn.rollback()
+            raise HTTPException(409, str(exc)) from exc
+
+
+@app.post("/executions/{execution_id}/repeat")
+def api_repeat_execution(
+    execution_id: str,
+    req: ExecutionRepeatRequest,
+    operator_id: str = Depends(authenticate_operator),
+):
+    with get_connection() as conn:
+        conn.execute("BEGIN IMMEDIATE")
+        try:
+            res = execution_broker.repeat_execution(
+                conn, execution_id,
+                idempotency_key=req.idempotency_key,
+                approval_id=req.approval_id,
+                actor=operator_id,
+            )
+            conn.commit()
+            return res
+        except ExecutionKillSwitchError as exc:
+            conn.rollback()
+            raise HTTPException(423, str(exc)) from exc
+        except ExecutionPolicyError as exc:
+            conn.rollback()
+            code = 429 if exc.reason_code in {"worker_concurrency_exceeded"} else 403
+            raise HTTPException(code, str(exc)) from exc
+        except ExecutionNotFoundError as exc:
+            conn.rollback()
+            raise HTTPException(404, str(exc)) from exc
+        except ExecutionValidationError as exc:
+            conn.rollback()
+            raise HTTPException(400, str(exc)) from exc
+
+
+@app.get("/executions/{execution_id}/evidence")
+def api_get_execution_evidence(execution_id: str):
+    with get_connection() as conn:
+        try:
+            execution_broker.get_execution(conn, execution_id)
+            return execution_broker.evidence_store.list_evidence(conn, execution_id=execution_id)
+        except ExecutionValidationError as exc:
+            raise HTTPException(400, str(exc)) from exc
+        except ExecutionNotFoundError as exc:
+            raise HTTPException(404, str(exc)) from exc
+
+
+@app.get("/evidence")
+def api_list_evidence(limit: int = Query(default=50, ge=1, le=200)):
+    with get_connection() as conn:
+        return execution_broker.evidence_store.list_evidence(conn, limit=limit)
+
+
+@app.get("/evidence/{evidence_id}")
+def api_get_evidence(evidence_id: str):
+    with get_connection() as conn:
+        try:
+            return execution_broker.evidence_store.get_evidence(conn, evidence_id)
+        except ExecutionValidationError as exc:
+            raise HTTPException(400, str(exc)) from exc
+        except ExecutionNotFoundError as exc:
+            raise HTTPException(404, str(exc)) from exc
+
+
+@app.post("/evidence/{evidence_id}/verify-integrity")
+def api_verify_evidence_integrity(
+    evidence_id: str,
+    operator_id: str = Depends(authenticate_operator),
+):
+    with get_connection() as conn:
+        conn.execute("BEGIN IMMEDIATE")
+        try:
+            res = execution_broker.evidence_store.verify_integrity(conn, evidence_id, actor=operator_id)
+            conn.commit()
+            return res
+        except ExecutionValidationError as exc:
+            conn.rollback()
+            raise HTTPException(400, str(exc)) from exc
+        except ExecutionNotFoundError as exc:
+            conn.rollback()
+            raise HTTPException(404, str(exc)) from exc
+
+
+@app.get("/verifications/{verification_id}")
+def api_get_verification(verification_id: str):
+    with get_connection() as conn:
+        try:
+            return execution_broker.verification_engine.get_verification(conn, verification_id)
+        except ExecutionValidationError as exc:
+            raise HTTPException(400, str(exc)) from exc
+        except ExecutionNotFoundError as exc:
+            raise HTTPException(404, str(exc)) from exc

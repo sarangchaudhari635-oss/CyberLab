@@ -26,6 +26,7 @@ from orchestrator import lab_cli, scope_engine
 from orchestrator.app import database, main
 
 TEST_TOKEN = "unit-test-lab-token"
+TEST_OPERATOR_TOKEN = "unit-test-operator-token"
 
 
 def _find_free_port() -> int:
@@ -132,6 +133,8 @@ class LabApiAndWorkflowTests(unittest.TestCase):
             {
                 "WORKER_API_TOKEN": TEST_TOKEN,
                 "WORKER_ID": "worker-1",
+                "OPERATOR_API_TOKEN": TEST_OPERATOR_TOKEN,
+                "OPERATOR_ID": "test-operator",
                 "TASK_LEASE_SECONDS": "60",
                 "MAX_TASK_ATTEMPTS": "3",
             },
@@ -163,6 +166,9 @@ class LabApiAndWorkflowTests(unittest.TestCase):
         database.DB_PATH = self.orig_db_path
         self.tmpdir.cleanup()
 
+    def _op_headers(self):
+        return {"X-Operator-Token": TEST_OPERATOR_TOKEN}
+
     def _create_lab(self, name="Research Lab 1", status="active", env="isolated_docker", network="172.28.0.0/24"):
         code, body = _http_json(
             self.base_url,
@@ -175,6 +181,7 @@ class LabApiAndWorkflowTests(unittest.TestCase):
                 "network_identifier": network,
                 "status": status,
             },
+            headers=self._op_headers(),
         )
         self.assertEqual(code, 200, body)
         return body
@@ -201,6 +208,7 @@ class LabApiAndWorkflowTests(unittest.TestCase):
                 "version_confidence": 0.9,
                 "status": status,
             },
+            headers=self._op_headers(),
         )
         self.assertEqual(code, 200, body)
         return body
@@ -218,7 +226,7 @@ class LabApiAndWorkflowTests(unittest.TestCase):
             "expires_at": future,
         }
         payload.update(overrides)
-        code, body = _http_json(self.base_url, "POST", f"/labs/{lab_id}/scope", payload)
+        code, body = _http_json(self.base_url, "POST", f"/labs/{lab_id}/scope", payload, headers=self._op_headers())
         self.assertEqual(code, 200, body)
         return body
 
@@ -235,6 +243,7 @@ class LabApiAndWorkflowTests(unittest.TestCase):
             "POST",
             "/labs",
             {"name": "Bad net", "environment_type": "local_vm", "network_identifier": "0.0.0.0/0"},
+            headers=self._op_headers(),
         )
         self.assertEqual(code, 400)
 
@@ -250,6 +259,7 @@ class LabApiAndWorkflowTests(unittest.TestCase):
                 "host_identifier": "8.8.8.8",
                 "environment": "internal_lab",
             },
+            headers=self._op_headers(),
         )
         self.assertEqual(code, 400)
 
@@ -268,6 +278,7 @@ class LabApiAndWorkflowTests(unittest.TestCase):
                 "permitted_actions": ["passive_fingerprint"],
                 "expires_at": database.format_utc(database.utc_now() + timedelta(hours=1)),
             },
+            headers=self._op_headers(),
         )
         self.assertEqual(code, 409)
 
@@ -406,6 +417,7 @@ class LabApiAndWorkflowTests(unittest.TestCase):
             "POST",
             f"/approvals/{apr['id']}/decide",
             {"status": "approved", "approver": "lab-owner", "expires_at": future_exp},
+            headers=self._op_headers(),
         )
         self.assertEqual(code, 200)
         self.assertEqual(decided["status"], "approved")
@@ -426,6 +438,7 @@ class LabApiAndWorkflowTests(unittest.TestCase):
             "POST",
             f"/approvals/{apr['id']}/decide",
             {"status": "approved", "approver": "lab-owner", "expires_at": past_exp},
+            headers=self._op_headers(),
         )
         _, dec_exp = _http_json(
             self.base_url,

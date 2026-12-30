@@ -14,8 +14,10 @@ import re
 
 try:
     from .app.database import parse_utc, utc_now
+    from .kill_switch import get_system_state
 except ImportError:
     from app.database import parse_utc, utc_now
+    from kill_switch import get_system_state
 
 ALLOWED_ENVIRONMENT_TYPES = {
     "isolated_docker",
@@ -209,6 +211,18 @@ def validate_scope_request(
 
     if request_count < 1:
         return deny("invalid_request_count", "request_count must be at least 1")
+
+    # 0. Global kill switch check (fails closed if stopped or state invalid).
+    has_sys_ctrl = conn.execute(
+        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='system_control'"
+    ).fetchone()
+    if has_sys_ctrl is not None:
+        sys_state = get_system_state(conn=conn)
+        if sys_state["stopped"]:
+            return deny(
+                "system_stopped",
+                f"Global kill switch is active: {sys_state['reason'] or 'stopped'}",
+            )
 
     scope = conn.execute(
         "SELECT * FROM lab_scope WHERE id = ?",

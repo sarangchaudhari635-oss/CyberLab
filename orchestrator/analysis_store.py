@@ -11,6 +11,11 @@ import os
 from pathlib import Path
 import re
 
+try:
+    from .resource_config import enforce_disk_space
+except ImportError:
+    from resource_config import enforce_disk_space
+
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
 
 MAX_ARTIFACT_BYTES = 65536
@@ -78,6 +83,14 @@ def write_analysis_artifact(
 
     # Enforce strict workspace boundary.
     target_path.relative_to(analysis_root)
+
+    # Enforce disk-space guard before writing artifact (no auto-cleanup).
+    enforce_disk_space(
+        analysis_root,
+        required_bytes=len(content_bytes),
+        action="analysis_artifact_write",
+        actor="analysis_store",
+    )
 
     target_dir.mkdir(parents=True, exist_ok=True)
     target_path.write_bytes(content_bytes)

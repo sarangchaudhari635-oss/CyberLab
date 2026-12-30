@@ -16,3 +16,10 @@ workspace/output/
 
 # Runtime data
 orchestrator/data/
+
+# Backup files
+*.bak
+*.save
+
+# Standalone Obsidian/Git knowledge vault repository
+AI Ecosystem/
